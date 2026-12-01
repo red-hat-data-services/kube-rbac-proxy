@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- [SECURITY] Enforce `user.groups` in static authorization rules. Previously the groups field was silently ignored, so a group-only rule matched every authenticated user (RHAI-22813). This is a behavior change: rules that listed groups but relied on them being ignored will now enforce the groups check. Group names must match the effective (post-prefix) group name, e.g. `oidc:team-a` when `--oidc-groups-prefix=oidc:` is set.
+- [ENHANCEMENT] Add HTTP/2 health check (`--http2-read-idle-timeout`, `--http2-ping-timeout`) to bound slow-client stalls on HTTP/2 connections (RHAI-29798, RHAI-48451, RHAI-48532)
+- [ENHANCEMENT] Update Go to 1.27.3 across all build paths
+
 ## 0.21.1 / 2026-03-15
 
 - [ENHANCEMENT] Bump dependencies

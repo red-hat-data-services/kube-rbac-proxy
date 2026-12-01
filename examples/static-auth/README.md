@@ -199,3 +199,7 @@ A configuration setting for the static authorization feature for non-resource re
 ```
 
 The values in the above example are just aimed at illustrating what is possible. An omitted configuration setting is interpreted as a wildcard. E.g. if a static-auth configuration omits the `user` setting, any user can be statically authorized if a request fits the remaining configuration.
+
+When `user.groups` is configured, the request user must be a member of at least one of the listed groups. When both `user.name` and `user.groups` are configured, both must match. When `user.name` is omitted but `user.groups` is configured, any user in one of the listed groups matches.
+
+Group names in the configuration must match the effective group names in the request, which include any prefix applied by the authentication strategy. For example, when `--oidc-groups-prefix=oidc:` is set, a group that the identity provider reports as `team-a` arrives as `oidc:team-a`, and the static rule must list `oidc:team-a` to match it. This is the same behavior as `user.name` with `--oidc-username-prefix`.
