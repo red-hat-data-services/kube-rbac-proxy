@@ -409,6 +409,7 @@ func Run(cfg *completedProxyRunOptions) error {
 	protectedHandler := buildProtectedHandler(proxy.ServeHTTP, cfg.auth, authenticator, authorizer, cfg.authTimeout, auditLogger)
 
 	handler := buildRequestHandler(proxy.ServeHTTP, protectedHandler, cfg.allowPaths, cfg.ignorePaths)
+	handler = filters.StripIdentityHeaders(cfg.auth.Authentication.Header, handler)
 	handler = withRequestTimeouts(handler, cfg.upstreamTimeout, cfg.authTimeout)
 
 	mux := http.NewServeMux()

@@ -151,3 +151,35 @@ func WithAuthHeaders(cfg *authn.AuthnHeaderConfig, handler http.HandlerFunc) htt
 		handler.ServeHTTP(w, req)
 	}
 }
+
+// StripIdentityHeaders removes client-supplied identity headers from the
+// request before any routing decision is made. This prevents header
+// injection on paths that bypass authentication (--ignore-paths): without
+// this, a client can set x-remote-user or x-remote-groups and the
+// upstream sees the injected identity as if the proxy authenticated it.
+// On protected paths these headers are overwritten by WithAuthHeaders
+// after authentication, so stripping only changes behavior for ignored
+// paths where the headers would otherwise pass through unmodified.
+func StripIdentityHeaders(cfg *authn.AuthnHeaderConfig, handler http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, req *http.Request) {
+		// Always strip the well-known default names, regardless of
+		// whether auth-header-fields is enabled, so a misconfigured
+		// upstream cannot be tricked by a client sending them.
+		req.Header.Del("x-remote-user")
+		req.Header.Del("x-remote-groups")
+
+		// Strip any custom names configured for this deployment, but never
+		// the Authorization header: bearer-token authentication reads it
+		// after this filter, and stripping it would reject every request.
+		if cfg != nil && cfg.Enabled {
+			for _, name := range []string{cfg.UserFieldName, cfg.GroupsFieldName} {
+				if strings.EqualFold(name, "Authorization") {
+					continue
+				}
+				req.Header.Del(name)
+			}
+		}
+
+		handler(w, req)
+	}
+}
