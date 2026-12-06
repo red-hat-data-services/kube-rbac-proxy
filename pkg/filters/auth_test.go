@@ -154,7 +154,7 @@ func TestWithAuthorization(t *testing.T) {
 		{
 			name: "should fail with error on authorization",
 			req:  userRequest,
-			authz: authorizerFunc(func(ctx context.Context, attr authorizer.Attributes) (authorizer.Decision, string, error) {
+			authz: authorizer.AuthorizerFunc(func(ctx context.Context, attr authorizer.Attributes) (authorizer.Decision, string, error) {
 				return authorizer.DecisionDeny, "there is an error", errors.New("this is an error")
 			}),
 			cfg:    &authz.Config{},
@@ -163,7 +163,7 @@ func TestWithAuthorization(t *testing.T) {
 		{
 			name: "should fail with authorization failure",
 			req:  userRequest,
-			authz: authorizerFunc(func(ctx context.Context, attr authorizer.Attributes) (authorizer.Decision, string, error) {
+			authz: authorizer.AuthorizerFunc(func(ctx context.Context, attr authorizer.Attributes) (authorizer.Decision, string, error) {
 				return authorizer.DecisionDeny, "not authorized", nil
 			}),
 			cfg:    &authz.Config{},
@@ -172,7 +172,7 @@ func TestWithAuthorization(t *testing.T) {
 		{
 			name: "should succeed with authorization",
 			req:  userRequest,
-			authz: authorizerFunc(func(ctx context.Context, attr authorizer.Attributes) (authorizer.Decision, string, error) {
+			authz: authorizer.AuthorizerFunc(func(ctx context.Context, attr authorizer.Attributes) (authorizer.Decision, string, error) {
 				return authorizer.DecisionAllow, "authorized!", nil
 			}),
 			cfg:    &authz.Config{},
@@ -184,7 +184,7 @@ func TestWithAuthorization(t *testing.T) {
 				r := httptest.NewRequest(http.MethodPost, "/api/v1/evaluations/jobs/j1/events", nil)
 				return r.WithContext(request.WithUser(r.Context(), &user.DefaultInfo{}))
 			}(),
-			authz: approver{},
+			authz: fakeAuthorizer(authorizer.DecisionAllow),
 			cfg: &authz.Config{
 				Endpoints: []authz.Endpoint{{
 					Path: "/api/v1/evaluations/jobs/*/events",
@@ -210,7 +210,7 @@ func TestWithAuthorization(t *testing.T) {
 				r := httptest.NewRequest(http.MethodGet, "/api/v1/evaluations/jobs/j1/events", nil)
 				return r.WithContext(request.WithUser(r.Context(), &user.DefaultInfo{}))
 			}(),
-			authz: approver{},
+			authz: fakeAuthorizer(authorizer.DecisionAllow),
 			cfg: &authz.Config{
 				Endpoints: []authz.Endpoint{{
 					Path: "/api/v1/evaluations/jobs/*/events",
@@ -265,7 +265,7 @@ func TestAuthorizationAttributesObserverReceivesResolvedValues(t *testing.T) {
 
 	var observed []authorizer.Attributes
 	handler := filters.WithAuthorizationAttributesObserver(
-		authorizerFunc(func(context.Context, authorizer.Attributes) (authorizer.Decision, string, error) {
+		authorizer.AuthorizerFunc(func(context.Context, authorizer.Attributes) (authorizer.Decision, string, error) {
 			return authorizer.DecisionAllow, "", nil
 		}),
 		cfg,
@@ -284,12 +284,6 @@ func TestAuthorizationAttributesObserverReceivesResolvedValues(t *testing.T) {
 	if observed[0].GetName() != "fraud-detector" || observed[0].GetNamespace() != "models" {
 		t.Fatalf("observed resource = %s/%s, want models/fraud-detector", observed[0].GetNamespace(), observed[0].GetName())
 	}
-}
-
-type authorizerFunc func(context.Context, authorizer.Attributes) (authorizer.Decision, string, error)
-
-func (a authorizerFunc) Authorize(ctx context.Context, attr authorizer.Attributes) (authorizer.Decision, string, error) {
-	return a(ctx, attr)
 }
 
 func TestWithAuthHeaders(t *testing.T) {
@@ -380,7 +374,7 @@ func TestProxyWithOIDCSupport(t *testing.T) {
 			description: "Request with invalid Token should be authenticated and rejected with 401",
 			given: given{
 				req:        fakeJWTRequest("GET", "/accounts", "Bearer INVALID"),
-				authorizer: denier{},
+				authorizer: fakeAuthorizer(authorizer.DecisionDeny),
 			},
 			expected: expected{
 				status: http.StatusUnauthorized,
@@ -390,7 +384,7 @@ func TestProxyWithOIDCSupport(t *testing.T) {
 			description: "Request with valid token should return 403 due to lack of permissions",
 			given: given{
 				req:        fakeJWTRequest("GET", "/accounts", "Bearer VALID"),
-				authorizer: denier{},
+				authorizer: fakeAuthorizer(authorizer.DecisionDeny),
 			},
 			expected: expected{
 				status: http.StatusForbidden,
@@ -400,7 +394,7 @@ func TestProxyWithOIDCSupport(t *testing.T) {
 			description: "Request with valid token, should return 200 due to lack of permissions",
 			given: given{
 				req:        fakeJWTRequest("GET", "/accounts", "Bearer VALID"),
-				authorizer: approver{},
+				authorizer: fakeAuthorizer(authorizer.DecisionAllow),
 			},
 			expected: expected{
 				status:     http.StatusOK,
@@ -456,16 +450,10 @@ func fakeOIDCAuthenticator(t *testing.T, fakeUser *user.DefaultInfo) authenticat
 	return auth
 }
 
-type denier struct{}
-
-func (d denier) Authorize(ctx context.Context, auth authorizer.Attributes) (authorized authorizer.Decision, reason string, err error) {
-	return authorizer.DecisionDeny, "user not allowed", nil
-}
-
-type approver struct{}
-
-func (a approver) Authorize(ctx context.Context, auth authorizer.Attributes) (authorized authorizer.Decision, reason string, err error) {
-	return authorizer.DecisionAllow, "user allowed", nil
+func fakeAuthorizer(decision authorizer.Decision) authorizer.Authorizer {
+	return authorizer.AuthorizerFunc(func(ctx context.Context, attr authorizer.Attributes) (authorizer.Decision, string, error) {
+		return decision, "", nil
+	})
 }
 
 type given struct {
