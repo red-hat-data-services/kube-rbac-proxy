@@ -25,13 +25,17 @@ import (
 	k8sapiflag "k8s.io/component-base/cli/flag"
 	"k8s.io/klog/v2"
 
+	"github.com/brancz/kube-rbac-proxy/pkg/audit"
 	"github.com/brancz/kube-rbac-proxy/pkg/authn"
 	"github.com/brancz/kube-rbac-proxy/pkg/authz"
 	"github.com/brancz/kube-rbac-proxy/pkg/proxy"
 	"github.com/spf13/pflag"
 )
 
-const defaultUpstreamTimeout = 30 * time.Second
+const (
+	defaultUpstreamTimeout = 30 * time.Second
+	defaultAuthTimeout     = 30 * time.Second
+)
 
 type ProxyRunOptions struct {
 	ConfigFileName string
@@ -44,6 +48,7 @@ type ProxyRunOptions struct {
 	UpstreamTimeout    time.Duration
 	UpstreamForceH2C   bool
 	UpstreamCAFile     string
+	AuthTimeout        time.Duration
 	Auth               *proxy.Config
 	TLS                *TLSConfig
 	KubeconfigLocation string
@@ -55,6 +60,13 @@ type ProxyRunOptions struct {
 
 	QPS   float32
 	Burst int
+
+	AuditLogProfile        audit.Profile
+	AuditResourceName      string
+	AuditResourceNamespace string
+	AuditResourceType      string
+	AuditAIProvider        string
+	AuditUseForwardedFor   bool
 
 	flagSet *pflag.FlagSet
 }
@@ -73,6 +85,7 @@ type TLSConfig struct {
 func NewProxyRunOptions() *ProxyRunOptions {
 	return &ProxyRunOptions{
 		UpstreamTimeout: defaultUpstreamTimeout,
+		AuthTimeout:     defaultAuthTimeout,
 		Auth: &proxy.Config{
 			Authentication: &authn.AuthnConfig{
 				X509:   &authn.X509Config{},
@@ -82,7 +95,8 @@ func NewProxyRunOptions() *ProxyRunOptions {
 			},
 			Authorization: &authz.Config{},
 		},
-		TLS: &TLSConfig{},
+		TLS:             &TLSConfig{},
+		AuditLogProfile: audit.ProfileNone,
 	}
 }
 
@@ -94,7 +108,7 @@ func (o *ProxyRunOptions) Flags() k8sapiflag.NamedFlagSets {
 	flagset.StringVar(&o.InsecureListenAddress, "insecure-listen-address", "", "[DEPRECATED] The address the kube-rbac-proxy HTTP server should listen on.")
 	flagset.StringVar(&o.SecureListenAddress, "secure-listen-address", "", "The address the kube-rbac-proxy HTTPs server should listen on.")
 	flagset.StringVar(&o.Upstream, "upstream", "", "The upstream URL to proxy to once requests have successfully been authenticated and authorized.")
-	flagset.DurationVar(&o.UpstreamTimeout, "upstream-timeout", 30*time.Second, "Maximum amount of time the server will wait for a response from the upstream.")
+	flagset.DurationVar(&o.UpstreamTimeout, "upstream-timeout", defaultUpstreamTimeout, "Maximum total time from request start through authentication, authorization, writing the upstream request, and receiving upstream response headers. A value of 0 disables the overall timeout; response-body streaming is not limited.")
 	flagset.BoolVar(&o.UpstreamForceH2C, "upstream-force-h2c", false, "Force h2c to communicate with the upstream. This is required when the upstream speaks h2c(http/2 cleartext - insecure variant of http/2) only. For example, go-grpc server in the insecure mode, such as helm's tiller w/o TLS, speaks h2c only")
 	flagset.StringVar(&o.UpstreamCAFile, "upstream-ca-file", "", "The CA the upstream uses for TLS connection. This is required when the upstream uses TLS and its own CA certificate")
 	flagset.StringVar(&o.ConfigFileName, "config-file", "", "Configuration file to configure kube-rbac-proxy.")
@@ -118,6 +132,7 @@ func (o *ProxyRunOptions) Flags() k8sapiflag.NamedFlagSets {
 	flagset.StringVar(&o.Auth.Authentication.Header.GroupsFieldName, "auth-header-groups-field-name", "x-remote-groups", "The name of the field inside a http(2) request header to tell the upstream server about the user's groups")
 	flagset.StringVar(&o.Auth.Authentication.Header.GroupSeparator, "auth-header-groups-field-separator", "|", "The separator string used for concatenating multiple group names in a groups header field's value")
 	flagset.StringSliceVar(&o.Auth.Authentication.Token.Audiences, "auth-token-audiences", []string{}, "Comma-separated list of token audiences to accept. By default a token does not have to have any specific audience. It is recommended to set a specific audience.")
+	flagset.DurationVar(&o.AuthTimeout, "auth-timeout", defaultAuthTimeout, "Maximum amount of time allowed for authentication and authorization together. The earlier of this limit and --upstream-timeout applies. A value of 0 disables only the auth-specific limit.")
 
 	//Authn OIDC flags
 	flagset.StringVar(&o.Auth.Authentication.OIDC.IssuerURL, "oidc-issuer", "", "The URL of the OpenID issuer, only HTTPS scheme will be accepted. If set, it will be used to verify the OIDC JSON Web Token (JWT).")
@@ -137,6 +152,15 @@ func (o *ProxyRunOptions) Flags() k8sapiflag.NamedFlagSets {
 	// HTTP2 flags
 	flagset.Uint32Var(&o.HTTP2MaxConcurrentStreams, "http2-max-concurrent-streams", 100, "The maximum number of concurrent streams per HTTP/2 connection.")
 	flagset.Uint32Var(&o.HTTP2MaxSize, "http2-max-size", 256*1024, "The maximum number of bytes that the server will accept for frame size and buffer per stream in a HTTP/2 request.")
+
+	// Audit flags
+	auditFlagSet := namedFlagSets.FlagSet("audit logging")
+	auditFlagSet.Var(&o.AuditLogProfile, "audit-log-profile", `Audit logging profile. Supported values are "none" (disabled) and "metadata" (request and response metadata without bodies).`)
+	auditFlagSet.StringVar(&o.AuditResourceName, "audit-resource-name", "", "Resource name to include in audit events. Falls back to authorization resourceAttributes.name.")
+	auditFlagSet.StringVar(&o.AuditResourceNamespace, "audit-resource-namespace", "", "Resource namespace to include in audit events. Falls back to authorization resourceAttributes.namespace.")
+	auditFlagSet.StringVar(&o.AuditResourceType, "audit-resource-type", "", "OCSF resource type to include in audit events.")
+	auditFlagSet.StringVar(&o.AuditAIProvider, "audit-ai-provider", "", "AI provider to include in audit events when a resource name is resolved.")
+	auditFlagSet.BoolVar(&o.AuditUseForwardedFor, "audit-use-forwarded-for", false, "Trust X-Forwarded-For for audit source addresses. Enable only when the listener is reached through a trusted router.")
 
 	// disabled flags
 	o.addDisabledFlags(flagset)
@@ -182,6 +206,17 @@ For more information, please go to https://github.com/brancz/kube-rbac-proxy/iss
 
 	if len(o.AllowPaths) > 0 && len(o.IgnorePaths) > 0 {
 		errs = append(errs, fmt.Errorf("cannot use --allow-paths and --ignore-paths together"))
+	}
+
+	if err := o.AuditLogProfile.Validate(); err != nil {
+		errs = append(errs, err)
+	}
+
+	if o.AuthTimeout < 0 {
+		errs = append(errs, fmt.Errorf("--auth-timeout cannot be negative"))
+	}
+	if o.UpstreamTimeout < 0 {
+		errs = append(errs, fmt.Errorf("--upstream-timeout cannot be negative"))
 	}
 
 	for _, pathAllowed := range o.AllowPaths {
