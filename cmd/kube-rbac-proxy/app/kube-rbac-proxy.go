@@ -67,6 +67,13 @@ import (
 
 const auditShutdownTimeout = 5 * time.Second
 
+// maxUploadBufferPerConnection caps the total HTTP/2 connection-level
+// receive window per connection across all streams. Without this cap,
+// --http2-max-size x --http2-max-concurrent-streams (default 256 KiB x 100
+// = 25.6 MiB) is committed per connection, and an unauthenticated client
+// can open many connections to commit unbounded aggregate memory.
+const maxUploadBufferPerConnection = 4 << 20
+
 func NewKubeRBACProxyCommand() *cobra.Command {
 	o := options.NewProxyRunOptions()
 	cmd := &cobra.Command{
@@ -259,6 +266,13 @@ func Complete(o *options.ProxyRunOptions) (*completedProxyRunOptions, error) {
 		MaxReadFrameSize:             o.HTTP2MaxSize,
 		MaxUploadBufferPerStream:     int32(o.HTTP2MaxSize),
 		MaxUploadBufferPerConnection: int32(o.HTTP2MaxSize) * int32(o.HTTP2MaxConcurrentStreams),
+	}
+	// Cap the per-connection upload buffer to 4 MiB so unauthenticated
+	// clients cannot commit 25.6 MiB (256 KiB x 100 streams) of memory
+	// per connection before authentication runs. Individual stream
+	// buffers remain at --http2-max-size.
+	if completed.http2Options.MaxUploadBufferPerConnection > maxUploadBufferPerConnection {
+		completed.http2Options.MaxUploadBufferPerConnection = maxUploadBufferPerConnection
 	}
 
 	// HTTP/2 health check: bounds slow-client stalls (including the request
