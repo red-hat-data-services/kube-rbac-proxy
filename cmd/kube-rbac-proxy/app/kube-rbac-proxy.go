@@ -741,6 +741,25 @@ func applyTLSConfig(config *tls.Config, options *options.TLSConfig) error {
 		return fmt.Errorf("failed to convert TLS curve preferences: %w", err)
 	}
 
+	// Warn when all configured curves are non-FIPS-approved: under FIPS mode
+	// crypto/tls silently drops them from the effective preference list,
+	// leaving an empty set that aborts every TLS handshake with a confusing
+	// error that does not point at the configuration.
+	if len(curvePreferences) > 0 {
+		hasFIPSApproved := false
+		for _, curve := range curvePreferences {
+			switch curve {
+			case tls.CurveP256, tls.CurveP384, tls.CurveP521,
+				tls.X25519MLKEM768, tls.SecP256r1MLKEM768,
+				tls.SecP384r1MLKEM1024, tls.MLKEM1024:
+				hasFIPSApproved = true
+			}
+		}
+		if !hasFIPSApproved {
+			klog.Warningf("TLS curve preferences contain no FIPS-approved curves; under FIPS mode all configured curves would be dropped and every TLS handshake would fail: %v", options.CurvePreferences)
+		}
+	}
+
 	config.CipherSuites = cipherSuiteIDs
 	config.CurvePreferences = curvePreferences
 	config.MinVersion = version
