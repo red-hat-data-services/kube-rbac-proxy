@@ -227,6 +227,37 @@ func TestWithAuthorization(t *testing.T) {
 			},
 			status: http.StatusForbidden,
 		},
+		{
+			name: "Format2 repeated header values, all allowed returns 200",
+			req: func() *http.Request {
+				r := httptest.NewRequest(http.MethodPost, "/api/v1/tenants/acme/events", nil)
+				r.Header.Add("X-Tenant", "tenant-a")
+				r.Header.Add("X-Tenant", "tenant-b")
+				return r.WithContext(request.WithUser(r.Context(), &user.DefaultInfo{}))
+			}(),
+			authz: authorizer.AuthorizerFunc(func(ctx context.Context, attr authorizer.Attributes) (authorizer.Decision, string, error) {
+				return authorizer.DecisionAllow, "", nil
+			}),
+			cfg:    format2TenantCfg(),
+			status: http.StatusOK,
+		},
+		{
+			name: "Format2 repeated header values, one denied returns 403",
+			req: func() *http.Request {
+				r := httptest.NewRequest(http.MethodPost, "/api/v1/tenants/acme/events", nil)
+				r.Header.Add("X-Tenant", "tenant-a")
+				r.Header.Add("X-Tenant", "tenant-b")
+				return r.WithContext(request.WithUser(r.Context(), &user.DefaultInfo{}))
+			}(),
+			authz: authorizer.AuthorizerFunc(func(ctx context.Context, attr authorizer.Attributes) (authorizer.Decision, string, error) {
+				if attr.GetNamespace() == "tenant-b" {
+					return authorizer.DecisionDeny, "not authorized", nil
+				}
+				return authorizer.DecisionAllow, "", nil
+			}),
+			cfg:    format2TenantCfg(),
+			status: http.StatusForbidden,
+		},
 	} {
 		tt := tt
 		t.Run(tt.name, func(t *testing.T) {
@@ -245,6 +276,62 @@ func TestWithAuthorization(t *testing.T) {
 				t.Errorf("want: %d\nhave: %d", tt.status, res.StatusCode)
 			}
 		})
+	}
+}
+
+func TestWithAuthorizationChecksEveryRecord(t *testing.T) {
+	for _, denied := range []string{"tenant-a", "tenant-b"} {
+		t.Run("deny "+denied, func(t *testing.T) {
+			seen := map[string]bool{}
+			authorizer := authorizer.AuthorizerFunc(func(ctx context.Context, attr authorizer.Attributes) (authorizer.Decision, string, error) {
+				seen[attr.GetNamespace()] = true
+				if attr.GetNamespace() == denied {
+					return authorizer.DecisionDeny, "not authorized", nil
+				}
+				return authorizer.DecisionAllow, "", nil
+			})
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/tenants/acme/events", nil)
+			req.Header.Add("X-Tenant", "tenant-a")
+			req.Header.Add("X-Tenant", "tenant-b")
+			req = req.WithContext(request.WithUser(req.Context(), &user.DefaultInfo{}))
+			cfg := format2TenantCfg()
+			cfg.PrepareEndpoints()
+			handlerCalled := false
+			rec := httptest.NewRecorder()
+			filters.WithAuthorization(authorizer, cfg, func(http.ResponseWriter, *http.Request) { handlerCalled = true }).ServeHTTP(rec, req)
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("status=%d, want 403 when %s is denied", rec.Code, denied)
+			}
+			if handlerCalled {
+				t.Fatalf("downstream handler ran despite %s being denied", denied)
+			}
+			if !seen["tenant-a"] {
+				t.Fatalf("authorizer never saw tenant-a (seen: %v)", seen)
+			}
+			if denied == "tenant-b" && !seen["tenant-b"] {
+				t.Fatalf("authorizer never saw tenant-b (seen: %v)", seen)
+			}
+		})
+	}
+}
+
+func format2TenantCfg() *authz.Config {
+	return &authz.Config{
+		Endpoints: []authz.Endpoint{{
+			Path: "/api/v1/tenants/{tenant}/events",
+			Mappings: []authz.EndpointMapping{{
+				Methods: []string{"post"},
+				Resources: []authz.EndpointResourceRule{{
+					Rewrites: authz.SubjectAccessReviewRewrites{
+						ByHTTPHeader: &authz.HTTPHeaderRewriteConfig{Name: "X-Tenant"},
+					},
+					ResourceAttributes: authz.ResourceAttributes{
+						Namespace: "{{.FromHeader}}",
+						Verb:      "create",
+					},
+				}},
+			}},
+		}},
 	}
 }
 

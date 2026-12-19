@@ -17,8 +17,10 @@
 package authz
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"k8s.io/apiserver/pkg/authentication/user"
@@ -175,4 +177,107 @@ func TestStaticAuthorizerEvaluateConditions(t *testing.T) {
 	if decision != authorizer.DecisionDeny || !errors.Is(err, authorizer.ErrorConditionEvaluationNotSupported) {
 		t.Errorf("want: %v, %v\nhave: %v, %v", authorizer.DecisionDeny, authorizer.ErrorConditionEvaluationNotSupported, decision, err)
 	}
+}
+
+func TestValidateFormat1Templates(t *testing.T) {
+	rewrites := &SubjectAccessReviewRewrites{ByQueryParameter: &QueryParameterRewriteConfig{Name: "namespace"}}
+	tests := []struct {
+		name      string
+		cfg       *Config
+		wantErr   bool
+		errSubstr string
+	}{
+		{
+			name: "nil config accepted",
+			cfg:  nil,
+		},
+		{
+			name: "nil resourceAttributes accepted",
+			cfg:  &Config{Rewrites: rewrites},
+		},
+		{
+			name: "nil rewrites accepted (literal mode)",
+			cfg: &Config{ResourceAttributes: &ResourceAttributes{
+				Namespace: "{{",
+			}},
+		},
+		{
+			name: "valid templates accepted and cached",
+			cfg: &Config{
+				Rewrites: rewrites,
+				ResourceAttributes: &ResourceAttributes{
+					Namespace: "{{ .Value }}",
+					Name:      "pod-{{ .Value }}",
+				},
+			},
+		},
+		{
+			name: "unclosed action rejected",
+			cfg: &Config{
+				Rewrites: rewrites,
+				ResourceAttributes: &ResourceAttributes{
+					Namespace: "{{",
+				},
+			},
+			wantErr:   true,
+			errSubstr: "authorization.resourceAttributes.namespace",
+		},
+		{
+			name: "unknown function rejected",
+			cfg: &Config{
+				Rewrites: rewrites,
+				ResourceAttributes: &ResourceAttributes{
+					Name: "{{ nosuchfunction .Value }}",
+				},
+			},
+			wantErr:   true,
+			errSubstr: "authorization.resourceAttributes.name",
+		},
+		{
+			name: "verb not validated (literal override, not a template)",
+			cfg: &Config{
+				Rewrites: rewrites,
+				ResourceAttributes: &ResourceAttributes{
+					Verb: "{{",
+				},
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateFormat1Templates(tc.cfg)
+			if tc.wantErr && err == nil {
+				t.Fatal("expected error")
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if tc.wantErr && !strings.Contains(err.Error(), tc.errSubstr) {
+				t.Errorf("error should contain %q, got: %v", tc.errSubstr, err)
+			}
+		})
+	}
+
+	t.Run("valid templates cached for reuse", func(t *testing.T) {
+		cfg := &Config{
+			Rewrites: rewrites,
+			ResourceAttributes: &ResourceAttributes{
+				Namespace: "{{ .Value }}",
+			},
+		}
+		if err := ValidateFormat1Templates(cfg); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		tmpl, ok := cfg.ResourceAttributes.CachedTemplates["{{ .Value }}"]
+		if !ok || tmpl == nil {
+			t.Fatal("expected cached template for \"{{ .Value }}\"")
+		}
+		var buf bytes.Buffer
+		if err := tmpl.Execute(&buf, struct{ Value string }{Value: "ns1"}); err != nil {
+			t.Fatalf("execute cached template: %v", err)
+		}
+		if buf.String() != "ns1" {
+			t.Errorf("cached template rendered %q, want %q", buf.String(), "ns1")
+		}
+	})
 }

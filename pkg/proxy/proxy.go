@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"fmt"
 	"net/http"
+	"slices"
 	"text/template"
 
 	"github.com/brancz/kube-rbac-proxy/pkg/authn"
@@ -53,19 +54,14 @@ func (n krpAuthorizerAttributesGetter) GetRequestAttributes(u user.Info, r *http
 		return nil, fmt.Errorf("error during authorization")
 	}
 
-	// When Format2 endpoints are configured, try path/method-scoped rules before Format1.
+	// Format2 endpoints take precedence over Format1 when the path matches.
+	// Attributes are not logged: template fields can carry request header/query values.
 	if len(n.authzConfig.Endpoints) > 0 {
 		attrs, matched, err := authz.EndpointAttributesFromRequest(u, r, n.authzConfig)
-		// Propagate errors from endpoint rules (e.g. required header or query missing).
 		if err != nil {
 			return nil, err
 		}
-		// If the request path matched an endpoint entry, use only those attributes (errors from
-		// rules, e.g. ErrEndpointMethodNotAllowed, are propagated; empty attrs without error is still possible for misconfigured empty resources).
 		if matched {
-			for _, a := range attrs {
-				klog.V(5).Infof("kube-rbac-proxy request attributes (endpoint rule): attrs=%#+v", a)
-			}
 			return attrs, nil
 		}
 	}
@@ -90,12 +86,6 @@ func (n krpAuthorizerAttributesGetter) GetRequestAttributes(u user.Info, r *http
 	}
 
 	var allAttrs []authorizer.Attributes
-
-	defer func() {
-		for _, attrs := range allAttrs {
-			klog.V(5).Infof("kube-rbac-proxy request attributes: attrs=%#+v", attrs)
-		}
-	}()
 
 	// Format1 with no resource block: authorize as a non-resource request against the incoming URL path.
 	if n.authzConfig.ResourceAttributes == nil {
@@ -132,22 +122,49 @@ func (n krpAuthorizerAttributesGetter) GetRequestAttributes(u user.Info, r *http
 
 	params := authz.CollectRewriteParams(r, n.authzConfig.Rewrites)
 
-	// Rewrites are configured but no header/query values were found: return empty (caller treats as bad request).
-	if len(params) == 0 {
-		return allAttrs, nil
+	if len(params) > authz.MaxRewriteAuthorizationRecords {
+		return nil, fmt.Errorf("rewrite expansion exceeds %d authorization records for a single request", authz.MaxRewriteAuthorizationRecords)
+	}
+	if slices.Contains(params, "") {
+		return nil, fmt.Errorf("authorization rewrite input has an empty value")
 	}
 
 	// Format1 with rewrites: one SAR per collected rewrite value, expanding {{ .Value }} in resource field templates.
 	for _, param := range params {
+		ra := n.authzConfig.ResourceAttributes
+		namespace, err := executeRewriteTemplate(ra.CachedTemplates, ra.Namespace, "namespace", param)
+		if err != nil {
+			return nil, err
+		}
+		apiGroup, err := executeRewriteTemplate(ra.CachedTemplates, ra.APIGroup, "apiGroup", param)
+		if err != nil {
+			return nil, err
+		}
+		apiVersion, err := executeRewriteTemplate(ra.CachedTemplates, ra.APIVersion, "apiVersion", param)
+		if err != nil {
+			return nil, err
+		}
+		resource, err := executeRewriteTemplate(ra.CachedTemplates, ra.Resource, "resource", param)
+		if err != nil {
+			return nil, err
+		}
+		subresource, err := executeRewriteTemplate(ra.CachedTemplates, ra.Subresource, "subresource", param)
+		if err != nil {
+			return nil, err
+		}
+		name, err := executeRewriteTemplate(ra.CachedTemplates, ra.Name, "name", param)
+		if err != nil {
+			return nil, err
+		}
 		attrs := authorizer.AttributesRecord{
 			User:            u,
 			Verb:            apiVerb,
-			Namespace:       templateWithValue(n.authzConfig.ResourceAttributes.Namespace, param),
-			APIGroup:        templateWithValue(n.authzConfig.ResourceAttributes.APIGroup, param),
-			APIVersion:      templateWithValue(n.authzConfig.ResourceAttributes.APIVersion, param),
-			Resource:        templateWithValue(n.authzConfig.ResourceAttributes.Resource, param),
-			Subresource:     templateWithValue(n.authzConfig.ResourceAttributes.Subresource, param),
-			Name:            templateWithValue(n.authzConfig.ResourceAttributes.Name, param),
+			Namespace:       namespace,
+			APIGroup:        apiGroup,
+			APIVersion:      apiVersion,
+			Resource:        resource,
+			Subresource:     subresource,
+			Name:            name,
 			ResourceRequest: true,
 		}
 		allAttrs = append(allAttrs, attrs)
@@ -155,12 +172,24 @@ func (n krpAuthorizerAttributesGetter) GetRequestAttributes(u user.Info, r *http
 	return allAttrs, nil
 }
 
-func templateWithValue(templateString, value string) string {
-	tmpl, _ := template.New("valueTemplate").Parse(templateString)
-	out := bytes.NewBuffer(nil)
-	err := tmpl.Execute(out, struct{ Value string }{Value: value})
-	if err != nil {
-		return ""
+// executeRewriteTemplate expands a Format1 resourceAttributes template with a
+// rewrite value. Templates are parsed once at config load by
+// ValidateFormat1Templates and cached; if the cache is empty (validation was
+// skipped) the template is parsed here. The rewrite value is deliberately
+// excluded from error messages: rewrite sources can carry credentials (e.g.
+// Authorization headers), and logging it would leak secrets (CWE-532).
+func executeRewriteTemplate(cache map[string]*template.Template, templateString, fieldName, value string) (string, error) {
+	tmpl, ok := cache[templateString]
+	if !ok {
+		var err error
+		tmpl, err = template.New("valueTemplate").Parse(templateString)
+		if err != nil {
+			return "", fmt.Errorf("resourceAttributes.%s: failed to parse template: %w", fieldName, err)
+		}
 	}
-	return out.String()
+	out := bytes.NewBuffer(nil)
+	if err := tmpl.Execute(out, struct{ Value string }{Value: value}); err != nil {
+		return "", fmt.Errorf("resourceAttributes.%s: failed to execute template: %w", fieldName, err)
+	}
+	return out.String(), nil
 }

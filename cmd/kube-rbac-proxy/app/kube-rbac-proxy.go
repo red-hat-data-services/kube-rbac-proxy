@@ -801,6 +801,9 @@ func parseAuthorizationConfigFile(filePath string) (*authz.Config, error) {
 		if err := authz.ValidateAuthorizationConfig(configFile.AuthorizationConfig); err != nil {
 			return nil, fmt.Errorf("invalid authorization config: %w", err)
 		}
+		if err := authz.ValidateFormat1Templates(configFile.AuthorizationConfig); err != nil {
+			return nil, fmt.Errorf("invalid authorization config: %w", err)
+		}
 	}
 
 	return configFile.AuthorizationConfig, nil

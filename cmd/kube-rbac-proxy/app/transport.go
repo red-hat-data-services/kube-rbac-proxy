@@ -148,6 +148,20 @@ func (r *cancelOnCloseReadWriteCloser) Close() error {
 }
 
 func initTransport(upstreamCAPool *x509.CertPool, upstreamClientCertPath, upstreamClientKeyPath string, timeout time.Duration) (http.RoundTripper, error) {
+	// Load the client cert/key before branching on the CA pool so the
+	// certificate is presented regardless of whether --upstream-ca-file
+	// is set. Previously the cert was silently ignored when the CA pool
+	// was nil (cert-without-CA is a legitimate configuration: system
+	// roots for server verification plus mTLS client auth).
+	var certKeyPair tls.Certificate
+	if len(upstreamClientCertPath) > 0 {
+		var err error
+		certKeyPair, err = tls.LoadX509KeyPair(upstreamClientCertPath, upstreamClientKeyPath)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read upstream client cert/key: %w", err)
+		}
+	}
+
 	if upstreamCAPool == nil {
 		// Create transport based on DefaultTransport for timeout support
 		transport := http.DefaultTransport.(*http.Transport).Clone()
@@ -157,16 +171,10 @@ func initTransport(upstreamCAPool *x509.CertPool, upstreamClientCertPath, upstre
 		}
 		transport.TLSClientConfig.MinVersion = tls.VersionTLS12
 		transport.TLSClientConfig.NextProtos = []string{"h2", "http/1.1"}
-		return transport, nil
-	}
-
-	var certKeyPair tls.Certificate
-	if len(upstreamClientCertPath) > 0 {
-		var err error
-		certKeyPair, err = tls.LoadX509KeyPair(upstreamClientCertPath, upstreamClientKeyPath)
-		if err != nil {
-			return nil, fmt.Errorf("failed to read upstream client cert/key: %w", err)
+		if certKeyPair.Certificate != nil {
+			transport.TLSClientConfig.Certificates = []tls.Certificate{certKeyPair}
 		}
+		return transport, nil
 	}
 
 	// Custom TLS config is required here: operator-supplied CA bundles
