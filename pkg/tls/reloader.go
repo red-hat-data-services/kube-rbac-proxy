@@ -46,6 +46,9 @@ type CertReloader struct {
 
 // NewCertReloader creates a new CertReloader that loads certs in an interval.
 func NewCertReloader(certPath, keyPath string, interval time.Duration) (*CertReloader, error) {
+	if interval <= 0 {
+		return nil, fmt.Errorf("TLS reload interval must be positive, got %v", interval)
+	}
 	r := &CertReloader{
 		certPath: certPath,
 		keyPath:  keyPath,
