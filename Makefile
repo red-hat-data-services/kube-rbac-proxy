@@ -62,21 +62,17 @@ ifeq ($(GOARCH), amd64)
 	docker tag $(DOCKER_REPO):$(VERSION)-$(GOARCH) $(CONTAINER_NAME)
 endif
 
-manifest-tool:
-	curl -fsSL https://github.com/estesp/manifest-tool/releases/download/v1.0.2/manifest-tool-linux-amd64 > ./manifest-tool
-	chmod +x ./manifest-tool
+manifest-push:
+	-docker manifest rm $(DOCKER_REPO):$(VERSION) 2>/dev/null
+	docker manifest create $(DOCKER_REPO):$(VERSION) $(addprefix $(DOCKER_REPO):$(VERSION)-,$(ALL_ARCH))
+	for arch in $(ALL_ARCH); do docker manifest annotate --arch "$$arch" $(DOCKER_REPO):$(VERSION) $(DOCKER_REPO):$(VERSION)-"$$arch" || exit 1; done
+	docker manifest push $(DOCKER_REPO):$(VERSION)
 
 push-%:
 	$(MAKE) GOARCH=$* container
 	docker push $(DOCKER_REPO):$(VERSION)-$*
 
-comma:= ,
-empty:=
-space:= $(empty) $(empty)
-manifest-push: manifest-tool
-	./manifest-tool push from-args --platforms $(subst $(space),$(comma),$(ALL_PLATFORMS)) --template $(DOCKER_REPO):$(VERSION)-ARCH --target $(DOCKER_REPO):$(VERSION)
-
-push: crossbuild manifest-tool $(addprefix push-,$(ALL_ARCH)) manifest-push
+push: crossbuild $(addprefix push-,$(ALL_ARCH)) manifest-push
 
 curl-container:
 	docker build -f ./examples/example-client/Dockerfile -t quay.io/brancz/krp-curl:v0.0.2 .
