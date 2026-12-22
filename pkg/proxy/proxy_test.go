@@ -108,6 +108,26 @@ func TestGeneratingAuthorizerAttributes(t *testing.T) {
 			"",
 		},
 		{
+			"with an empty query rewrite value",
+			&authz.Config{
+				Rewrites:           &authz.SubjectAccessReviewRewrites{ByQueryParameter: &authz.QueryParameterRewriteConfig{Name: "namespace"}},
+				ResourceAttributes: &authz.ResourceAttributes{Namespace: "{{ .Value }}"},
+			},
+			createRequest(map[string][]string{"namespace": {""}}, nil),
+			nil,
+			"empty value",
+		},
+		{
+			"with an empty header rewrite value after a nonempty value",
+			&authz.Config{
+				Rewrites:           &authz.SubjectAccessReviewRewrites{ByHTTPHeader: &authz.HTTPHeaderRewriteConfig{Name: "namespace"}},
+				ResourceAttributes: &authz.ResourceAttributes{Namespace: "{{ .Value }}"},
+			},
+			createRequest(nil, map[string][]string{"namespace": {"tenant1", ""}}),
+			nil,
+			"empty value",
+		},
+		{
 			"with http header rewrites config",
 			&authz.Config{
 				Rewrites:           &authz.SubjectAccessReviewRewrites{ByHTTPHeader: &authz.HTTPHeaderRewriteConfig{Name: "namespace"}},
@@ -319,6 +339,16 @@ func TestGeneratingAuthorizerAttributes(t *testing.T) {
 			},
 			"",
 		},
+		{
+			"with header rewrites exceeding the record budget",
+			&authz.Config{
+				Rewrites:           &authz.SubjectAccessReviewRewrites{ByHTTPHeader: &authz.HTTPHeaderRewriteConfig{Name: "namespace"}},
+				ResourceAttributes: &authz.ResourceAttributes{Namespace: "{{ .Value }}"},
+			},
+			createRequest(nil, map[string][]string{"namespace": make([]string, authz.MaxRewriteAuthorizationRecords+1)}),
+			nil,
+			"exceeds",
+		},
 	}
 
 	for _, c := range cases {
@@ -332,6 +362,9 @@ func TestGeneratingAuthorizerAttributes(t *testing.T) {
 			if c.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), c.wantErr) {
 					t.Fatalf("want err containing %q, got err=%v", c.wantErr, err)
+				}
+				if len(res) != 0 {
+					t.Fatalf("got %d authorization records on error, want none", len(res))
 				}
 				return
 			}

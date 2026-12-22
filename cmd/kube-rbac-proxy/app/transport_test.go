@@ -703,3 +703,47 @@ func generateClientCert(t *testing.T) ([]byte, []byte, *x509.CertPool, error) {
 
 	return certPEM, privKeyPEM, caPool, nil
 }
+
+func TestInitTransportClientCertWithoutCA(t *testing.T) {
+	certPath, keyPath := generateTestClientCert(t)
+	roundTripper, err := initTransport(nil, certPath, keyPath, 30*time.Second)
+	if err != nil {
+		t.Fatalf("initTransport: %v", err)
+	}
+	transport := roundTripper.(*http.Transport)
+	if len(transport.TLSClientConfig.Certificates) == 0 {
+		t.Fatal("client certificate not loaded when CA pool is nil")
+	}
+}
+
+func generateTestClientCert(t *testing.T) (certPath, keyPath string) {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	template := x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "test-client"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, &template, &template, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("create cert: %v", err)
+	}
+	dir := t.TempDir()
+	certPath = filepath.Join(dir, "client.crt")
+	keyPath = filepath.Join(dir, "client.key")
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)})
+	if err := os.WriteFile(certPath, certPEM, 0600); err != nil {
+		t.Fatalf("write cert: %v", err)
+	}
+	if err := os.WriteFile(keyPath, keyPEM, 0600); err != nil {
+		t.Fatalf("write key: %v", err)
+	}
+	return certPath, keyPath
+}

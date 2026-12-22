@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -50,6 +51,11 @@ func TestMatchEndpoint(t *testing.T) {
 		{"/api/v1/evaluations/jobs/*/events", "/api/v1/evaluations/jobs/j1/events/extra", false},
 		{"/api/v1/jobs/*", "//api/v1/jobs/99", true},
 		{"/api/v1/jobs/*", "/api/v1/jobs/99/", true},
+		{"/", "/", true},
+		{"/{tenant}", "/", false},
+		{"/{tenant}", "/books", true},
+		{"/*", "/", false},
+		{"/api/v1/{tenant}", "/api/v1/", false},
 	}
 
 	for _, c := range cases {
@@ -58,6 +64,96 @@ func TestMatchEndpoint(t *testing.T) {
 		if match != c.expectedMatch {
 			t.Errorf("MatchEndpoint(%q, pattern %q) = %v, want %v", c.path, c.pattern, match, c.expectedMatch)
 		}
+	}
+}
+
+func testFormat2Config(pattern string, rewrites SubjectAccessReviewRewrites, namespaceTemplate string) *Config {
+	return &Config{
+		Endpoints: []Endpoint{{
+			Path: pattern,
+			Mappings: []EndpointMapping{{
+				Methods: []string{http.MethodPost},
+				Resources: []EndpointResourceRule{{
+					Rewrites: rewrites,
+					ResourceAttributes: ResourceAttributes{
+						Namespace: namespaceTemplate,
+						APIGroup:  "trustyai.opendatahub.io",
+						Resource:  "status-events",
+					},
+				}},
+			}},
+		}},
+	}
+}
+
+// A non-canonical pattern is normalized at load and must match the requests
+// it was intended for; silently never matching is the vulnerability.
+func TestMatchEndpoint_NonCanonicalPatterns(t *testing.T) {
+	cases := []struct {
+		name     string
+		pattern  string
+		requests []struct {
+			path     string
+			expected bool
+		}
+	}{
+		{
+			name:    "trailing slash",
+			pattern: "/api/v1/jobs/",
+			requests: []struct {
+				path     string
+				expected bool
+			}{
+				{"/api/v1/jobs", true},
+				{"/api/v1/jobs/", true},
+				{"/api/v1/jobs/extra", false},
+			},
+		},
+		{
+			name:    "missing leading slash",
+			pattern: "api/v1/jobs",
+			requests: []struct {
+				path     string
+				expected bool
+			}{
+				{"/api/v1/jobs", true},
+				{"/api/v1/jobs/", true},
+				{"api/v1/jobs", true},
+			},
+		},
+		{
+			name:    "duplicate slashes",
+			pattern: "/api//v1/jobs",
+			requests: []struct {
+				path     string
+				expected bool
+			}{
+				{"/api/v1/jobs", true},
+				{"/api//v1/jobs", true},
+				{"/api/v1/jobs/extra", false},
+			},
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			cfg := testFormat2Config(c.pattern, SubjectAccessReviewRewrites{}, "{{.FromHeader}}")
+
+			if err := ValidateAuthorizationConfig(cfg); err != nil {
+				t.Fatalf("pattern %q rejected at startup, but normalization must make it valid: %v", c.pattern, err)
+			}
+
+			cfg.PrepareEndpoints()
+			endpoint := cfg.Endpoints[0]
+			for _, r := range c.requests {
+				if got := MatchEndpoint(r.path, endpoint); got != r.expected {
+					t.Errorf(
+						"MatchEndpoint(%q, pattern %q) = %v, want %v: non-canonical pattern was accepted at startup but silently never matches",
+						r.path, c.pattern, got, r.expected,
+					)
+				}
+			}
+		})
 	}
 }
 
@@ -126,6 +222,154 @@ func TestValidateAuthorizationConfig_EndpointMappingsMethods(t *testing.T) {
 		}},
 	}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestPathParamsRefs(t *testing.T) {
+	cases := []struct {
+		template string
+		want     []string
+	}{
+		{`{{ index .PathParams "a" }}`, []string{"a"}},
+		{`{{ .PathParams.a }}`, []string{"a"}},
+		{`ns-{{ index .PathParams "a" }}`, []string{"a"}},
+		{`{{ index .PathParams "a" }}-suffix`, []string{"a"}},
+		{`ns-{{ .PathParams.a }}-suffix`, []string{"a"}},
+		{`{{ index .PathParams "a" }}-{{ index .PathParams "b" }}`, []string{"a", "b"}},
+		{`{{ index .PathParams "a" }}{{ .PathParams.b }}`, []string{"a", "b"}},
+		{`{{ .PathParams.a }}{{ .PathParams.b }}`, []string{"a", "b"}},
+		{`{{ if .PathParams.a }}x{{ end }}`, []string{"a"}},
+		{`{{ with index .PathParams "a" }}{{ . }}{{ end }}`, []string{"a"}},
+		{"{{ index\n.PathParams\n\"a\" }}", []string{"a"}},
+		{`{{ (index .PathParams "a") }}`, []string{"a"}},
+		{"{{ index .PathParams `a` }}", []string{"a"}},
+		{"{{ index (.PathParams) `a` }}", []string{"a"}},
+		{"{{ index (.PathParams) \"a\" }}", []string{"a"}},
+		{`{{ index .OtherMap "a" }}`, nil},
+		{`{{ .FromHeader }}`, nil},
+		{``, nil},
+	}
+	for _, c := range cases {
+		analysis, err := analyzeCaptureTemplate(c.template)
+		if err != nil {
+			t.Fatalf("parse %q: %v", c.template, err)
+		}
+		var got []string
+		for _, ref := range analysis.refs {
+			got = append(got, *ref.name)
+		}
+		want := c.want
+		slices.Sort(got)
+		slices.Sort(want)
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("capture references in %q = %v, want %v", c.template, got, want)
+		}
+	}
+}
+
+func TestValidateAuthorizationConfig_pathCaptureReferences(t *testing.T) {
+	cfg := func(path, namespaceTemplate string) *Config {
+		return &Config{Endpoints: []Endpoint{{
+			Path: path,
+			Mappings: []EndpointMapping{{
+				Methods: []string{"get"},
+				Resources: []EndpointResourceRule{{
+					ResourceAttributes: ResourceAttributes{Namespace: namespaceTemplate, Verb: "get"},
+				}},
+			}},
+		}}}
+	}
+	cases := []struct {
+		name   string
+		cfg    *Config
+		substr string
+	}{
+		{
+			name:   "unknown capture via index",
+			cfg:    cfg("/api/{a}/x", `{{ index .PathParams "z" }}`),
+			substr: "references unknown path capture",
+		},
+		{
+			name: "known capture via index",
+			cfg:  cfg("/api/{a}/x", `{{ index .PathParams "a" }}`),
+		},
+		{
+			name:   "unknown capture via field access",
+			cfg:    cfg("/api/{a}/x", `{{ .PathParams.z }}`),
+			substr: "references unknown path capture",
+		},
+		{
+			name: "known capture via field access",
+			cfg:  cfg("/api/{a}/x", `{{ .PathParams.a }}`),
+		},
+		{
+			name:   "unknown capture via backquoted index",
+			cfg:    cfg("/api/{a}/x", "{{ index .PathParams `z` }}"),
+			substr: "references unknown path capture",
+		},
+		{
+			name:   "unknown capture via parenthesized index",
+			cfg:    cfg("/api/{a}/x", `{{ index (.PathParams) "z" }}`),
+			substr: "references unknown path capture",
+		},
+		{
+			name:   "unknown capture via root-qualified index",
+			cfg:    cfg("/api/{a}/x", `{{ index ($.PathParams) "z" }}`),
+			substr: `references unknown path capture "z"`,
+		},
+		{
+			name:   "empty capture key",
+			cfg:    cfg("/api/{a}/x", `{{ index .PathParams "" }}`),
+			substr: `references unknown path capture ""`,
+		},
+		{
+			name: "capture notation in text, comment and literal",
+			cfg:  cfg("/api/{a}/x", `ns-.PathParams.z{{/* .PathParams.z */}}{{ printf "%s" ".PathParams.z" }}`),
+		},
+		{
+			name:   "unknown capture embedded in combined template",
+			cfg:    cfg("/api/{a}/x", `ns-{{ index .PathParams "a" }}-{{ .PathParams.z }}`),
+			substr: "references unknown path capture",
+		},
+		{
+			name:   "reference is a prefix of a defined capture",
+			cfg:    cfg("/api/{a}/x", `{{ index .PathParams "ab" }}`),
+			substr: `references unknown path capture "ab"`,
+		},
+		{
+			name:   "defined capture is a prefix of the reference",
+			cfg:    cfg("/api/{ab}/x", `{{ index .PathParams "a" }}`),
+			substr: `references unknown path capture "a"`,
+		},
+		{
+			name:   "field-form near miss of a defined capture",
+			cfg:    cfg("/api/{a}/x", `{{ .PathParams.ab }}`),
+			substr: `references unknown path capture "ab"`,
+		},
+		{
+			name:   "case-sensitive capture match",
+			cfg:    cfg("/api/{a}/x", `{{ index .PathParams "A" }}`),
+			substr: `references unknown path capture "A"`,
+		},
+		{
+			name:   "capture reference without any captures in pattern",
+			cfg:    cfg("/api/v1/x", `{{ index .PathParams "tenant" }}`),
+			substr: "references unknown path capture",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateAuthorizationConfig(tc.cfg)
+			if tc.substr == "" {
+				if err != nil {
+					t.Fatalf("ValidateAuthorizationConfig() = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.substr) {
+				t.Fatalf("ValidateAuthorizationConfig() err=%v, want substring %q", err, tc.substr)
+			}
+		})
 	}
 }
 
@@ -210,6 +454,39 @@ func TestValidateAuthorizationConfig_invalidEndpointShape(t *testing.T) {
 			substr: "byHttpHeader",
 		},
 		{
+			name: "parent segment collapses captures",
+			cfg: &Config{Endpoints: []Endpoint{{
+				Path: "/api/v1/{tenant}/../{tenant2}",
+				Mappings: []EndpointMapping{{
+					Methods:   []string{"get"},
+					Resources: []EndpointResourceRule{{ResourceAttributes: ResourceAttributes{Verb: "get"}}},
+				}},
+			}}},
+			substr: "must not contain",
+		},
+		{
+			name: "degenerate dot path",
+			cfg: &Config{Endpoints: []Endpoint{{
+				Path: ".",
+				Mappings: []EndpointMapping{{
+					Methods:   []string{"get"},
+					Resources: []EndpointResourceRule{{ResourceAttributes: ResourceAttributes{Verb: "get"}}},
+				}},
+			}}},
+			substr: "must not contain",
+		},
+		{
+			name: "degenerate parent path",
+			cfg: &Config{Endpoints: []Endpoint{{
+				Path: "a/..",
+				Mappings: []EndpointMapping{{
+					Methods:   []string{"get"},
+					Resources: []EndpointResourceRule{{ResourceAttributes: ResourceAttributes{Verb: "get"}}},
+				}},
+			}}},
+			substr: "must not contain",
+		},
+		{
 			name: "byQueryParameter with empty name",
 			cfg: &Config{Endpoints: []Endpoint{{
 				Path: "/p",
@@ -227,6 +504,420 @@ func TestValidateAuthorizationConfig_invalidEndpointShape(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			err := ValidateAuthorizationConfig(tc.cfg)
+			if err == nil || !strings.Contains(err.Error(), tc.substr) {
+				t.Fatalf("ValidateAuthorizationConfig() err=%v, want substring %q", err, tc.substr)
+			}
+		})
+	}
+}
+
+func TestValidateAuthorizationConfigDoesNotMutateConfig(t *testing.T) {
+	namespace := `{{ index .PathParams "a" }}`
+	cfg := &Config{Endpoints: []Endpoint{
+		{Path: "/api/{a}/x", Mappings: []EndpointMapping{{
+			Methods:   []string{"get"},
+			Resources: []EndpointResourceRule{{ResourceAttributes: ResourceAttributes{Namespace: namespace}}},
+		}}},
+		{Path: "/api/{b}/x", Mappings: []EndpointMapping{{
+			Methods:   []string{"get"},
+			Resources: []EndpointResourceRule{{ResourceAttributes: ResourceAttributes{Namespace: `{{ index .PathParams "b" }}`}}},
+		}}},
+	}}
+	if err := ValidateAuthorizationConfig(cfg); err != nil {
+		t.Fatalf("ValidateAuthorizationConfig() = %v, want nil (same-position capture duplicates are equivalent)", err)
+	}
+	if got := cfg.Endpoints[0].Mappings[0].Resources[0].ResourceAttributes.Namespace; got != namespace {
+		t.Fatalf("validation mutated the live config: namespace template = %q", got)
+	}
+	cfg.PrepareEndpoints()
+	req := httptest.NewRequest("GET", "/api/seg/x", nil)
+	attrs, matched, err := EndpointAttributesFromRequest(testUser("u"), req, cfg)
+	if err != nil || !matched {
+		t.Fatalf("matched=%v err=%v", matched, err)
+	}
+	if ns := attrs[0].GetNamespace(); ns != "seg" {
+		t.Fatalf("namespace=%q, want %q (first rule must still render its capture)", ns, "seg")
+	}
+}
+
+func TestValidateAuthorizationConfig_mappingResourceBudget(t *testing.T) {
+	resources := make([]EndpointResourceRule, MaxRewriteAuthorizationRecords+1)
+	for i := range resources {
+		resources[i] = EndpointResourceRule{ResourceAttributes: ResourceAttributes{Verb: "get"}}
+	}
+	cfg := &Config{Endpoints: []Endpoint{{
+		Path:     "/api/v1/jobs",
+		Mappings: []EndpointMapping{{Methods: []string{"get"}, Resources: resources}},
+	}}}
+	err := ValidateAuthorizationConfig(cfg)
+	if err == nil || !strings.Contains(err.Error(), "resource rules") {
+		t.Fatalf("err=%v, want resource-count budget error", err)
+	}
+}
+
+func TestValidateAuthorizationConfig_NormalizedPathOverlap(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		first             string
+		second            string
+		sameRules         bool
+		firstMethod       string
+		namespaceTemplate string
+		wantError         bool
+	}{
+		{name: "normalized capture before literal", first: "/reports/{team}/", second: "/reports/books", wantError: true},
+		{name: "normalized literal before capture", first: "reports/books", second: "/reports/{team}", wantError: true},
+		{name: "partially overlapping patterns", first: "/reports//*/summary", second: "/reports/books/*", wantError: true},
+		{name: "existing canonical overlap", first: "/reports/{team}", second: "/reports/books"},
+		{name: "canonical endpoint first", first: "/reports/books", second: "/reports/{team}/"},
+		{name: "disjoint normalized pattern", first: "/reports/{team}/", second: "/collections/books"},
+		{name: "wildcard does not overlap root", first: "/*/", second: "/"},
+		{name: "overlap with identical rules and bindings", first: "/reports/*/", second: "/reports/books", sameRules: true},
+		{name: "overlap with equivalent method spelling", first: "/reports/*/", second: "/reports/books", sameRules: true, firstMethod: "post"},
+		{name: "overlap with unused capture", first: "/reports/{team}/", second: "/reports/books", sameRules: true},
+		{name: "overlap with different capture positions", first: "/reports/{team}/summary/", second: "/reports/books/{team}", sameRules: true, namespaceTemplate: "{{ .PathParams.team }}", wantError: true},
+		{name: "overlap with different whole-map bindings", first: "/reports/{team}/", second: "/reports/books", sameRules: true, namespaceTemplate: "{{ printf \"%v\" .PathParams }}", wantError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := testFormat2Config(tc.first, SubjectAccessReviewRewrites{}, tc.namespaceTemplate)
+			if tc.firstMethod != "" {
+				cfg.Endpoints[0].Mappings[0].Methods = []string{tc.firstMethod}
+			}
+			second := testFormat2Config(tc.second, SubjectAccessReviewRewrites{}, tc.namespaceTemplate).Endpoints[0]
+			if !tc.sameRules {
+				second.Mappings[0].Methods = []string{http.MethodGet}
+			}
+			cfg.Endpoints = append(cfg.Endpoints, second)
+
+			err := ValidateAuthorizationConfig(cfg)
+			if !tc.wantError {
+				if err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), "after normalization") ||
+				!strings.Contains(err.Error(), tc.first) || !strings.Contains(err.Error(), tc.second) {
+				t.Fatalf("expected overlap error naming %q and %q, got %v", tc.first, tc.second, err)
+			}
+		})
+	}
+}
+
+func TestValidateAuthorizationConfig_EquivalentMappings(t *testing.T) {
+	rule := func(namespace string) EndpointResourceRule {
+		return EndpointResourceRule{ResourceAttributes: ResourceAttributes{Namespace: namespace}}
+	}
+	mapping := func(method string, resources ...EndpointResourceRule) EndpointMapping {
+		return EndpointMapping{Methods: []string{method}, Resources: resources}
+	}
+
+	for _, tc := range []struct {
+		name      string
+		first     []EndpointMapping
+		second    []EndpointMapping
+		wantError bool
+	}{
+		{
+			name:   "template action spacing",
+			first:  []EndpointMapping{mapping(http.MethodGet, rule(`{{.FromHeader}}`))},
+			second: []EndpointMapping{mapping(http.MethodGet, rule(`{{ .FromHeader }}`))},
+		},
+		{
+			name:      "template literal spacing",
+			first:     []EndpointMapping{mapping(http.MethodGet, rule(`{{ print "one two" }}`))},
+			second:    []EndpointMapping{mapping(http.MethodGet, rule(`{{ print "one  two" }}`))},
+			wantError: true,
+		},
+		{
+			name:   "disjoint method mappings reordered",
+			first:  []EndpointMapping{mapping(http.MethodGet, rule("books")), mapping(http.MethodPost, rule("music"))},
+			second: []EndpointMapping{mapping(http.MethodPost, rule("music")), mapping(http.MethodGet, rule("books"))},
+		},
+		{
+			name:      "overlapping method mappings reordered",
+			first:     []EndpointMapping{mapping(http.MethodGet, rule("books")), mapping(http.MethodGet, rule("music"))},
+			second:    []EndpointMapping{mapping(http.MethodGet, rule("music")), mapping(http.MethodGet, rule("books"))},
+			wantError: true,
+		},
+		{
+			name:      "resource rule order differs",
+			first:     []EndpointMapping{mapping(http.MethodGet, rule("books"), rule("music"))},
+			second:    []EndpointMapping{mapping(http.MethodGet, rule("music"), rule("books"))},
+			wantError: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &Config{Endpoints: []Endpoint{
+				{Path: "/reports", Mappings: tc.first},
+				{Path: "/reports/", Mappings: tc.second},
+			}}
+			err := ValidateAuthorizationConfig(cfg)
+			if tc.wantError {
+				if err == nil || !strings.Contains(err.Error(), "different rules") {
+					t.Fatalf("expected different-rules error, got %v", err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestValidateAuthorizationConfig_RewriteNameComparison(t *testing.T) {
+	const headerName = "x-tenant"
+	cfg := testFormat2Config("/reports", SubjectAccessReviewRewrites{
+		ByHTTPHeader: &HTTPHeaderRewriteConfig{Name: headerName},
+	}, "{{ .FromHeader }}")
+	cfg.Endpoints = append(cfg.Endpoints, testFormat2Config("/reports/", SubjectAccessReviewRewrites{
+		ByHTTPHeader: &HTTPHeaderRewriteConfig{Name: "X-Tenant"},
+	}, "{{ .FromHeader }}").Endpoints[0])
+	if err := ValidateAuthorizationConfig(cfg); err != nil {
+		t.Fatalf("header names should compare case-insensitively: %v", err)
+	}
+	if got := cfg.Endpoints[0].Mappings[0].Resources[0].Rewrites.ByHTTPHeader.Name; got != headerName {
+		t.Fatalf("validation changed header name to %q", got)
+	}
+
+	cfg = testFormat2Config("/reports", SubjectAccessReviewRewrites{
+		ByQueryParameter: &QueryParameterRewriteConfig{Name: "tenant"},
+	}, "{{ .FromQueryString }}")
+	cfg.Endpoints = append(cfg.Endpoints, testFormat2Config("/reports/", SubjectAccessReviewRewrites{
+		ByQueryParameter: &QueryParameterRewriteConfig{Name: "Tenant"},
+	}, "{{ .FromQueryString }}").Endpoints[0])
+	if err := ValidateAuthorizationConfig(cfg); err == nil || !strings.Contains(err.Error(), "different rules") {
+		t.Fatalf("query names should compare case-sensitively: %v", err)
+	}
+}
+
+func TestValidateAuthorizationConfig_duplicateNormalizedPaths(t *testing.T) {
+	rules := func(verb string) []EndpointMapping {
+		return []EndpointMapping{{
+			Methods:   []string{"get"},
+			Resources: []EndpointResourceRule{{ResourceAttributes: ResourceAttributes{Verb: verb}}},
+		}}
+	}
+	cases := []struct {
+		name    string
+		entries []Endpoint
+		substr  string
+	}{
+		{
+			name: "trailing slash, different rules",
+			entries: []Endpoint{
+				{Path: "/api/v1/jobs", Mappings: rules("get")},
+				{Path: "/api/v1/jobs/", Mappings: rules("list")},
+			},
+			substr: "different rules",
+		},
+		{
+			name: "missing leading slash, different rules",
+			entries: []Endpoint{
+				{Path: "/api/v1/jobs", Mappings: rules("get")},
+				{Path: "api/v1/jobs", Mappings: rules("list")},
+			},
+			substr: "different rules",
+		},
+		{
+			name: "duplicate slashes, different rules",
+			entries: []Endpoint{
+				{Path: "/api/v1/jobs", Mappings: rules("get")},
+				{Path: "/api//v1/jobs", Mappings: rules("list")},
+			},
+			substr: "different rules",
+		},
+		{
+			name: "identical paths, different rules",
+			entries: []Endpoint{
+				{Path: "/api/v1/jobs", Mappings: rules("get")},
+				{Path: "/api/v1/jobs", Mappings: rules("list")},
+			},
+			substr: "different rules",
+		},
+		{
+			name: "identical paths, identical rules",
+			entries: []Endpoint{
+				{Path: "/api/v1/jobs", Mappings: rules("get")},
+				{Path: "/api/v1/jobs", Mappings: rules("get")},
+			},
+		},
+		{
+			name: "trailing slash, identical rules",
+			entries: []Endpoint{
+				{Path: "/api/v1/jobs", Mappings: rules("get")},
+				{Path: "/api/v1/jobs/", Mappings: rules("get")},
+			},
+		},
+		{
+			name: "identical paths, methods differ only in case",
+			entries: []Endpoint{
+				{Path: "/api/v1/jobs", Mappings: []EndpointMapping{{
+					Methods:   []string{"GET"},
+					Resources: []EndpointResourceRule{{ResourceAttributes: ResourceAttributes{Verb: "get"}}},
+				}}},
+				{Path: "/api/v1/jobs", Mappings: []EndpointMapping{{
+					Methods:   []string{"get"},
+					Resources: []EndpointResourceRule{{ResourceAttributes: ResourceAttributes{Verb: "get"}}},
+				}}},
+			},
+		},
+		{
+			name: "capture overlap, different rules",
+			entries: []Endpoint{
+				{Path: "/api/{a}/x", Mappings: rules("get")},
+				{Path: "/api/{b}/x", Mappings: rules("list")},
+			},
+			substr: "different rules",
+		},
+		{
+			name: "identical paths, same method set in different order",
+			entries: []Endpoint{
+				{Path: "/api/v1/jobs", Mappings: []EndpointMapping{{
+					Methods:   []string{"GET", "post"},
+					Resources: []EndpointResourceRule{{ResourceAttributes: ResourceAttributes{Verb: "get"}}},
+				}}},
+				{Path: "/api/v1/jobs", Mappings: []EndpointMapping{{
+					Methods:   []string{"POST", "get"},
+					Resources: []EndpointResourceRule{{ResourceAttributes: ResourceAttributes{Verb: "get"}}},
+				}}},
+			},
+		},
+		{
+			name: "identical paths, duplicated methods",
+			entries: []Endpoint{
+				{Path: "/api/v1/jobs", Mappings: []EndpointMapping{{
+					Methods:   []string{"get", "get"},
+					Resources: []EndpointResourceRule{{ResourceAttributes: ResourceAttributes{Verb: "get"}}},
+				}}},
+				{Path: "/api/v1/jobs", Mappings: []EndpointMapping{{
+					Methods:   []string{"get"},
+					Resources: []EndpointResourceRule{{ResourceAttributes: ResourceAttributes{Verb: "get"}}},
+				}}},
+			},
+		},
+		{
+			name: "identical rules with same capture at different positions",
+			entries: []Endpoint{
+				{Path: "/catalog/{collection}/{item}", Mappings: []EndpointMapping{{
+					Methods:   []string{"get"},
+					Resources: []EndpointResourceRule{{ResourceAttributes: ResourceAttributes{Namespace: `{{ index .PathParams "collection" }}`}}},
+				}}},
+				{Path: "/catalog/{item}/{collection}", Mappings: []EndpointMapping{{
+					Methods:   []string{"get"},
+					Resources: []EndpointResourceRule{{ResourceAttributes: ResourceAttributes{Namespace: `{{ index .PathParams "collection" }}`}}},
+				}}},
+			},
+			substr: "different rules",
+		},
+		{
+			name: "capture overlap with whole-map range, renamed captures",
+			entries: []Endpoint{
+				{Path: "/api/{a}/x", Mappings: []EndpointMapping{{
+					Methods: []string{"get"},
+					Resources: []EndpointResourceRule{{
+						ResourceAttributes: ResourceAttributes{Namespace: `{{ range $k, $v := .PathParams }}{{ $k }}{{ end }}`},
+					}},
+				}}},
+				{Path: "/api/{b}/x", Mappings: []EndpointMapping{{
+					Methods: []string{"get"},
+					Resources: []EndpointResourceRule{{
+						ResourceAttributes: ResourceAttributes{Namespace: `{{ range $k, $v := .PathParams }}{{ $k }}{{ end }}`},
+					}},
+				}}},
+			},
+			substr: "different rules",
+		},
+		{
+			name: "capture overlap with whole-map alias",
+			entries: []Endpoint{
+				testFormat2Config("/api/{a}/x", SubjectAccessReviewRewrites{}, `{{ $params := .PathParams }}{{ printf "%v" $params }}`).Endpoints[0],
+				testFormat2Config("/api/{b}/x", SubjectAccessReviewRewrites{}, `{{ $params := .PathParams }}{{ printf "%v" $params }}`).Endpoints[0],
+			},
+			substr: "different rules",
+		},
+		{
+			name: "capture overlap with different literal text",
+			entries: []Endpoint{
+				testFormat2Config("/api/{a}/x", SubjectAccessReviewRewrites{}, `{{ .PathParams.a }}{{ printf "%s" ".PathParams.a" }}`).Endpoints[0],
+				testFormat2Config("/api/{b}/x", SubjectAccessReviewRewrites{}, `{{ .PathParams.b }}{{ printf "%s" ".PathParams.b" }}`).Endpoints[0],
+			},
+			substr: "different rules",
+		},
+		{
+			name: "capture overlap, rules reference captures at the same position",
+			entries: []Endpoint{
+				{Path: "/api/{a}/x", Mappings: []EndpointMapping{{
+					Methods: []string{"get"},
+					Resources: []EndpointResourceRule{{
+						ResourceAttributes: ResourceAttributes{Namespace: `{{ index .PathParams "a" }}`},
+					}},
+				}}},
+				{Path: "/api/{b}/x", Mappings: []EndpointMapping{{
+					Methods: []string{"get"},
+					Resources: []EndpointResourceRule{{
+						ResourceAttributes: ResourceAttributes{Namespace: `{{ index .PathParams "b" }}`},
+					}},
+				}}},
+			},
+		},
+		{
+			name: "capture overlap, rules reference captures at different positions",
+			entries: []Endpoint{
+				{Path: "/api/{a}/{b}", Mappings: []EndpointMapping{{
+					Methods: []string{"get"},
+					Resources: []EndpointResourceRule{{
+						ResourceAttributes: ResourceAttributes{Namespace: `{{ index .PathParams "a" }}`},
+					}},
+				}}},
+				{Path: "/api/{c}/{d}", Mappings: []EndpointMapping{{
+					Methods: []string{"get"},
+					Resources: []EndpointResourceRule{{
+						ResourceAttributes: ResourceAttributes{Namespace: `{{ index .PathParams "d" }}`},
+					}},
+				}}},
+			},
+			substr: "different rules",
+		},
+		{
+			name: "capture overlap, identical rules",
+			entries: []Endpoint{
+				{Path: "/api/{a}/x", Mappings: rules("get")},
+				{Path: "/api/{b}/x", Mappings: rules("get")},
+			},
+		},
+		{
+			name: "capture vs wildcard overlap, identical rules",
+			entries: []Endpoint{
+				{Path: "/api/{a}/x", Mappings: rules("get")},
+				{Path: "/api/*/x", Mappings: rules("get")},
+			},
+		},
+		{
+			name: "duplicate path with empty mappings reports mappings error",
+			entries: []Endpoint{
+				{Path: "/api/v1/jobs", Mappings: rules("get")},
+				{Path: "/api/v1/jobs/", Mappings: nil},
+			},
+			substr: "mappings must contain",
+		},
+		{
+			name: "distinct patterns",
+			entries: []Endpoint{
+				{Path: "/api/v1/jobs", Mappings: rules("get")},
+				{Path: "/api/v1/jobs/*", Mappings: rules("list")},
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &Config{Endpoints: tc.entries}
+			err := ValidateAuthorizationConfig(cfg)
+			if tc.substr == "" {
+				if err != nil {
+					t.Fatalf("ValidateAuthorizationConfig() = %v, want nil", err)
+				}
+				return
+			}
 			if err == nil || !strings.Contains(err.Error(), tc.substr) {
 				t.Fatalf("ValidateAuthorizationConfig() err=%v, want substring %q", err, tc.substr)
 			}
@@ -324,6 +1015,58 @@ func TestEndpointAttributesFromRequest_MissingHeader(t *testing.T) {
 	}
 	if err == nil {
 		t.Fatal("expected error for missing header")
+	}
+}
+
+func TestEndpointAttributesFromRequest_RejectsUnresolvedTemplateNamespace(t *testing.T) {
+	cfg := testFormat2Config("/reports/{team}", SubjectAccessReviewRewrites{}, `{{ $params := .PathParams }}{{ index $params "missing" }}`)
+	cfg.PrepareEndpoints()
+	req := httptest.NewRequest(http.MethodPost, "/reports/books", nil)
+	attrs, matched, err := EndpointAttributesFromRequest(testUser("u"), req, cfg)
+	if !matched || err == nil || len(attrs) != 0 {
+		t.Fatalf("matched=%t, attrs=%v, err=%v; want matched endpoint with an error and no records", matched, attrs, err)
+	}
+}
+
+func TestEndpointAttributesFromRequest_EmptyNamespace(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		rewrites SubjectAccessReviewRewrites
+		template string
+		wantErr  bool
+	}{
+		{
+			name:     "header template resolves empty",
+			rewrites: SubjectAccessReviewRewrites{ByHTTPHeader: &HTTPHeaderRewriteConfig{Name: "X-Scope"}},
+			template: `{{ if eq .FromHeader "team" }}books{{ end }}`,
+			wantErr:  true,
+		},
+		{
+			name:     "query template resolves empty",
+			rewrites: SubjectAccessReviewRewrites{ByQueryParameter: &QueryParameterRewriteConfig{Name: "scope"}},
+			template: `{{ if eq .FromQueryString "team" }}books{{ end }}`,
+			wantErr:  true,
+		},
+		{name: "namespace omitted"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := testFormat2Config("/reports", tc.rewrites, tc.template)
+			cfg.PrepareEndpoints()
+			req := httptest.NewRequest(http.MethodPost, "/reports?scope=books", nil)
+			req.Header.Set("X-Scope", "books")
+
+			attrs, matched, err := EndpointAttributesFromRequest(testUser("u"), req, cfg)
+			if !matched {
+				t.Fatal("expected endpoint match")
+			}
+			if tc.wantErr {
+				if err == nil || !strings.Contains(err.Error(), "resourceAttributes.namespace") || len(attrs) != 0 {
+					t.Fatalf("attrs=%v, err=%v; want namespace error and no records", attrs, err)
+				}
+			} else if err != nil || len(attrs) != 1 || attrs[0].GetNamespace() != "" {
+				t.Fatalf("attrs=%v, err=%v; want one record without a namespace", attrs, err)
+			}
+		})
 	}
 }
 
@@ -478,8 +1221,8 @@ func TestEndpointAttributesFromRequest_PathDoesNotPopulateValue(t *testing.T) {
 				Methods: []string{"get"},
 				Resources: []EndpointResourceRule{{
 					ResourceAttributes: ResourceAttributes{
-						Namespace: "{{.Value}}",
-						Resource:  "pods",
+						Name:     "{{.Value}}",
+						Resource: "pods",
 					},
 				}},
 			}},
@@ -496,8 +1239,8 @@ func TestEndpointAttributesFromRequest_PathDoesNotPopulateValue(t *testing.T) {
 		t.Fatal("expected match")
 	}
 	rec := attrs[0].(authorizer.AttributesRecord)
-	if rec.Namespace != "" {
-		t.Fatalf("Namespace=%q, want empty because .Value is reserved for rewrites", rec.Namespace)
+	if rec.Name != "" {
+		t.Fatalf("Name=%q, want empty because .Value is reserved for rewrites", rec.Name)
 	}
 }
 
@@ -533,5 +1276,271 @@ func TestEndpointAttributesFromRequest_LegacyWildcardHeaderRewrite(t *testing.T)
 	rec := attrs[0].(authorizer.AttributesRecord)
 	if rec.Namespace != "header-ns" {
 		t.Fatalf("Namespace=%q, want %q (legacy wildcard must not replace header .Value)", rec.Namespace, "header-ns")
+	}
+}
+
+// Every repeated header value is forwarded upstream, so all must be authorized.
+func TestEndpointAttributesFromRequest_RepeatedHeaderValues(t *testing.T) {
+	cfg := testFormat2Config(
+		"/api/v1/tenants/{tenant}/events",
+		SubjectAccessReviewRewrites{ByHTTPHeader: &HTTPHeaderRewriteConfig{Name: "X-Tenant"}},
+		"{{.FromHeader}}",
+	)
+	cfg.PrepareEndpoints()
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/tenants/acme/events", nil)
+	req.Header.Add("X-Tenant", "tenant-a")
+	req.Header.Add("X-Tenant", "tenant-b")
+
+	attrs, matched, err := EndpointAttributesFromRequest(testUser("alice"), req, cfg)
+	if err != nil {
+		t.Fatalf("EndpointAttributesFromRequest: %v", err)
+	}
+	if !matched {
+		t.Fatal("endpoint must match the request path")
+	}
+
+	authorized := map[string]bool{}
+	for _, a := range attrs {
+		authorized[a.GetNamespace()] = true
+	}
+	for _, want := range []string{"tenant-a", "tenant-b"} {
+		if !authorized[want] {
+			t.Errorf(
+				"no SAR attributes authorize namespace %q (covered: %v): request is authorized against the first header value only while the reverse proxy forwards all values upstream",
+				want, authorized,
+			)
+		}
+	}
+}
+
+func TestEndpointAttributesFromRequest_RepeatedQueryValues(t *testing.T) {
+	cfg := testFormat2Config(
+		"/api/v1/tenants/{tenant}/events",
+		SubjectAccessReviewRewrites{ByQueryParameter: &QueryParameterRewriteConfig{Name: "namespace"}},
+		"{{.FromQueryString}}",
+	)
+	cfg.PrepareEndpoints()
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/tenants/acme/events?namespace=tenant-a&namespace=tenant-b", nil)
+
+	attrs, matched, err := EndpointAttributesFromRequest(testUser("alice"), req, cfg)
+	if err != nil {
+		t.Fatalf("EndpointAttributesFromRequest: %v", err)
+	}
+	if !matched {
+		t.Fatal("endpoint must match the request path")
+	}
+
+	authorized := map[string]bool{}
+	for _, a := range attrs {
+		authorized[a.GetNamespace()] = true
+	}
+	for _, want := range []string{"tenant-a", "tenant-b"} {
+		if !authorized[want] {
+			t.Errorf(
+				"no SAR attributes authorize namespace %q (covered: %v): request is authorized against the first query value only while the reverse proxy forwards all values upstream",
+				want, authorized,
+			)
+		}
+	}
+}
+
+func TestEndpointAttributesFromRequest_EmptyRewriteValues(t *testing.T) {
+	headerCfg := testFormat2Config(
+		"/api/v1/tenants/{tenant}/events",
+		SubjectAccessReviewRewrites{ByHTTPHeader: &HTTPHeaderRewriteConfig{Name: "X-Tenant"}},
+		"{{.FromHeader}}",
+	)
+	headerCfg.PrepareEndpoints()
+
+	for name, values := range map[string][]string{
+		"empty value last":  {"tenant-a", ""},
+		"empty value first": {"", "tenant-a"},
+	} {
+		t.Run("header "+name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/tenants/acme/events", nil)
+			for _, v := range values {
+				req.Header.Add("X-Tenant", v)
+			}
+			_, _, err := EndpointAttributesFromRequest(testUser("u"), req, headerCfg)
+			if err == nil || !strings.Contains(err.Error(), "empty value") {
+				t.Fatalf("err=%v, want empty-value error", err)
+			}
+		})
+	}
+
+	queryCfg := testFormat2Config(
+		"/api/v1/tenants/{tenant}/events",
+		SubjectAccessReviewRewrites{ByQueryParameter: &QueryParameterRewriteConfig{Name: "namespace"}},
+		"{{.FromQueryString}}",
+	)
+	queryCfg.PrepareEndpoints()
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/tenants/acme/events?namespace=tenant-a&namespace=", nil)
+	_, _, err := EndpointAttributesFromRequest(testUser("u"), req, queryCfg)
+	if err == nil || !strings.Contains(err.Error(), "empty value") {
+		t.Fatalf("err=%v, want empty-value error for query", err)
+	}
+
+	bare := httptest.NewRequest(http.MethodPost, "/api/v1/tenants/acme/events?namespace=", nil)
+	_, _, err = EndpointAttributesFromRequest(testUser("u"), bare, queryCfg)
+	if err == nil || !strings.Contains(err.Error(), "empty value") {
+		t.Fatalf("err=%v, want empty-value error for a bare empty query parameter", err)
+	}
+}
+
+func TestEndpointAttributesFromRequest_CombinedRewrites(t *testing.T) {
+	cfg := &Config{
+		Endpoints: []Endpoint{{
+			Path: "/api/v1/tenants/{tenant}/events",
+			Mappings: []EndpointMapping{{
+				Methods: []string{http.MethodPost},
+				Resources: []EndpointResourceRule{{
+					Rewrites: SubjectAccessReviewRewrites{
+						ByHTTPHeader:     &HTTPHeaderRewriteConfig{Name: "X-Tenant"},
+						ByQueryParameter: &QueryParameterRewriteConfig{Name: "scope"},
+					},
+					ResourceAttributes: ResourceAttributes{
+						Namespace: "{{.FromHeader}}-{{.FromQueryString}}",
+						Name:      "{{.Value}}",
+					},
+				}},
+			}},
+		}},
+	}
+	cfg.PrepareEndpoints()
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/tenants/acme/events?scope=x&scope=y", nil)
+	req.Header.Add("X-Tenant", "tenant-a")
+	req.Header.Add("X-Tenant", "tenant-b")
+
+	attrs, matched, err := EndpointAttributesFromRequest(testUser("u"), req, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !matched {
+		t.Fatal("expected match")
+	}
+	if len(attrs) != 4 {
+		t.Fatalf("len(attrs)=%d, want 4 (2x2 cartesian)", len(attrs))
+	}
+	got := map[string]string{}
+	for _, a := range attrs {
+		got[a.GetNamespace()] = a.GetName()
+	}
+	want := map[string]string{
+		"tenant-a-x": "tenant-a",
+		"tenant-a-y": "tenant-a",
+		"tenant-b-x": "tenant-b",
+		"tenant-b-y": "tenant-b",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("records = %v, want %v (each Name must match its own record's header)", got, want)
+	}
+}
+
+func TestEndpointAttributesFromRequest_RewriteExpansionLimit(t *testing.T) {
+	cfg := testFormat2Config(
+		"/api/v1/tenants/{tenant}/events",
+		SubjectAccessReviewRewrites{ByHTTPHeader: &HTTPHeaderRewriteConfig{Name: "X-Tenant"}},
+		"{{.FromHeader}}",
+	)
+	cfg.PrepareEndpoints()
+
+	over := httptest.NewRequest(http.MethodPost, "/api/v1/tenants/acme/events", nil)
+	for range 100 {
+		over.Header.Add("X-Tenant", "tenant")
+	}
+	_, _, err := EndpointAttributesFromRequest(testUser("u"), over, cfg)
+	if err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("err=%v, want expansion-limit error for 100 repeated header values", err)
+	}
+	if !strings.Contains(err.Error(), "/api/v1/tenants/{tenant}/events") || !strings.Contains(err.Error(), "rule 0") {
+		t.Fatalf("err=%v, want endpoint path and rule index in the error", err)
+	}
+
+	atLimit := httptest.NewRequest(http.MethodPost, "/api/v1/tenants/acme/events", nil)
+	for range MaxRewriteAuthorizationRecords {
+		atLimit.Header.Add("X-Tenant", "tenant")
+	}
+	attrs, matched, err := EndpointAttributesFromRequest(testUser("u"), atLimit, cfg)
+	if err != nil {
+		t.Fatalf("err=%v, want no error at the limit", err)
+	}
+	if !matched || len(attrs) != MaxRewriteAuthorizationRecords {
+		t.Fatalf("matched=%v len(attrs)=%d, want %d records at the limit", matched, len(attrs), MaxRewriteAuthorizationRecords)
+	}
+
+	twoRuleCfg := &Config{
+		Endpoints: []Endpoint{{
+			Path: "/api/v1/tenants/{tenant}/events",
+			Mappings: []EndpointMapping{{
+				Methods: []string{http.MethodPost},
+				Resources: []EndpointResourceRule{
+					{
+						Rewrites:           SubjectAccessReviewRewrites{ByHTTPHeader: &HTTPHeaderRewriteConfig{Name: "X-Tenant"}},
+						ResourceAttributes: ResourceAttributes{Namespace: "{{.FromHeader}}"},
+					},
+					{
+						Rewrites:           SubjectAccessReviewRewrites{ByHTTPHeader: &HTTPHeaderRewriteConfig{Name: "X-Tenant"}},
+						ResourceAttributes: ResourceAttributes{Namespace: "{{.FromHeader}}"},
+					},
+				},
+			}},
+		}},
+	}
+	twoRuleCfg.PrepareEndpoints()
+
+	crossReq := httptest.NewRequest(http.MethodPost, "/api/v1/tenants/acme/events", nil)
+	for range 40 {
+		crossReq.Header.Add("X-Tenant", "tenant")
+	}
+	_, _, err = EndpointAttributesFromRequest(testUser("u"), crossReq, twoRuleCfg)
+	if err == nil || !strings.Contains(err.Error(), "rule 1") {
+		t.Fatalf("err=%v, want rule-1 expansion-limit error for combined rules above the budget", err)
+	}
+
+	productCfg := &Config{Endpoints: []Endpoint{{
+		Path: "/api/v1/tenants/{tenant}/events",
+		Mappings: []EndpointMapping{{
+			Methods: []string{http.MethodPost},
+			Resources: []EndpointResourceRule{{
+				Rewrites: SubjectAccessReviewRewrites{
+					ByHTTPHeader:     &HTTPHeaderRewriteConfig{Name: "X-Tenant"},
+					ByQueryParameter: &QueryParameterRewriteConfig{Name: "scope"},
+				},
+				ResourceAttributes: ResourceAttributes{Namespace: "{{.FromHeader}}-{{.FromQueryString}}"},
+			}},
+		}},
+	}}}
+	productCfg.PrepareEndpoints()
+	productReq := httptest.NewRequest(http.MethodPost, "/api/v1/tenants/acme/events?scope=1&scope=2&scope=3&scope=4&scope=5&scope=6&scope=7&scope=8", nil)
+	for range 8 {
+		productReq.Header.Add("X-Tenant", "tenant")
+	}
+	productAttrs, _, err := EndpointAttributesFromRequest(testUser("u"), productReq, productCfg)
+	if err != nil {
+		t.Fatalf("err=%v, want no error for an 8x8 cartesian product at the budget", err)
+	}
+	if len(productAttrs) != MaxRewriteAuthorizationRecords {
+		t.Fatalf("len(attrs)=%d, want %d for the 8x8 cartesian product", len(productAttrs), MaxRewriteAuthorizationRecords)
+	}
+}
+
+func TestCollectRewriteParams_AllValues(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "/metrics?namespace=tenant-a&namespace=tenant-b", nil)
+	req.Header.Add("X-Tenant", "tenant-c")
+	req.Header.Add("X-Tenant", "tenant-d")
+
+	rewrites := &SubjectAccessReviewRewrites{
+		ByQueryParameter: &QueryParameterRewriteConfig{Name: "namespace"},
+		ByHTTPHeader:     &HTTPHeaderRewriteConfig{Name: "X-Tenant"},
+	}
+
+	params := CollectRewriteParams(req, rewrites)
+	want := []string{"tenant-a", "tenant-b", "tenant-c", "tenant-d"}
+	if !reflect.DeepEqual(params, want) {
+		t.Errorf("CollectRewriteParams = %v, want %v", params, want)
 	}
 }
