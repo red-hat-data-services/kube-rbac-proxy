@@ -147,8 +147,8 @@ func (o *ProxyRunOptions) Flags() k8sapiflag.NamedFlagSets {
 	flagset.StringSliceVar(&o.TLS.CipherSuites, "tls-cipher-suites", nil, "Comma-separated list of cipher suites for the server. Values are from tls package constants (https://golang.org/pkg/crypto/tls/#pkg-constants). If omitted, the default Go cipher suites will be used")
 	flagset.Int32SliceVar(&o.TLS.CurvePreferences, "tls-curve-preferences", nil, "Comma-separated set of enabled numeric Go crypto/tls CurveID values for the server. Order is ignored. See https://pkg.go.dev/crypto/tls#CurveID for values supported by the current Go version. If omitted, Go defaults are used")
 	flagset.DurationVar(&o.TLS.ReloadInterval, "tls-reload-interval", time.Minute, "[DEPRECATED] The interval at which to watch for TLS certificate changes, by default set to 1 minute.")
-	flagset.StringVar(&o.TLS.UpstreamClientCertFile, "upstream-client-cert-file", "", "If set, the client will be used to authenticate the proxy to upstream. Requires --upstream-client-key-file to be set, too.")
-	flagset.StringVar(&o.TLS.UpstreamClientKeyFile, "upstream-client-key-file", "", "The key matching the certificate from --upstream-client-cert-file. If set, requires --upstream-client-cert-file to be set, too.")
+	flagset.StringVar(&o.TLS.UpstreamClientCertFile, "upstream-client-cert-file", "", "If set, the client certificate is used to authenticate the proxy to the upstream. Requires --upstream-client-key-file. Works with or without --upstream-ca-file.")
+	flagset.StringVar(&o.TLS.UpstreamClientKeyFile, "upstream-client-key-file", "", "The key matching the certificate from --upstream-client-cert-file. Requires --upstream-client-cert-file.")
 
 	// Auth flags
 	flagset.StringVar(&o.Auth.Authentication.X509.ClientCAFile, "client-ca-file", "", "If set, any request presenting a client certificate signed by one of the authorities in the client-ca-file is authenticated with an identity corresponding to the CommonName of the client certificate.")
@@ -233,6 +233,13 @@ For more information, please go to https://github.com/brancz/kube-rbac-proxy/iss
 
 	if len(o.AllowPaths) > 0 && len(o.IgnorePaths) > 0 {
 		errs = append(errs, fmt.Errorf("cannot use --allow-paths and --ignore-paths together"))
+	}
+
+	// Reject incomplete upstream client cert/key pairs: one without the
+	// other is a misconfiguration that would fail at TLS handshake time
+	// with a confusing error, or silently present no certificate.
+	if (o.TLS.UpstreamClientCertFile != "") != (o.TLS.UpstreamClientKeyFile != "") {
+		errs = append(errs, fmt.Errorf("--upstream-client-cert-file and --upstream-client-key-file must be set together"))
 	}
 
 	if err := o.AuditLogProfile.Validate(); err != nil {

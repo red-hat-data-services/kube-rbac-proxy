@@ -92,8 +92,8 @@ Kube-rbac-proxy flags:
       --tls-reload-interval duration                [DEPRECATED] The interval at which to watch for TLS certificate changes, by default set to 1 minute. (default 1m0s)
       --upstream string                             The upstream URL to proxy to once requests have successfully been authenticated and authorized.
       --upstream-ca-file string                     The CA the upstream uses for TLS connection. This is required when the upstream uses TLS and its own CA certificate
-      --upstream-client-cert-file string            If set, the client will be used to authenticate the proxy to upstream. Requires --upstream-client-key-file to be set, too.
-      --upstream-client-key-file string             The key matching the certificate from --upstream-client-cert-file. If set, requires --upstream-client-cert-file to be set, too.
+      --upstream-client-cert-file string            If set, the client certificate is used to authenticate the proxy to the upstream. Requires --upstream-client-key-file. Works with or without --upstream-ca-file.
+      --upstream-client-key-file string             The key matching the certificate from --upstream-client-cert-file. Requires --upstream-client-cert-file.
       --upstream-force-h2c                          Force h2c to communicate with the upstream. This is required when the upstream speaks h2c(http/2 cleartext - insecure variant of http/2) only. For example, go-grpc server in the insecure mode, such as helm's tiller w/o TLS, speaks h2c only
       --upstream-timeout duration                   Maximum total time from request start through authentication, authorization, writing the upstream request, and receiving upstream response headers. A value of 0 disables the overall timeout; response-body streaming is not limited. (default 30s)
 
@@ -111,6 +111,13 @@ Global flags:
   -h, --help                     help for kube-rbac-proxy
       --version version[=true]   --version, --version=raw prints version information and quits; --version=vX.Y.Z... sets the reported version
 ```
+
+### Upgrading authorization configuration
+
+* **Format2 endpoint paths (`authorization.endpoints`):** Patterns with a missing leading slash, repeated slashes, or a trailing slash now match their normalized path. `.` and `..` segments are rejected at startup. The first matching path still owns the request, so place specific endpoints before overlapping wildcard or capture patterns. Startup rejects conflicting patterns that match the same paths and overlaps where normalization would give an earlier pattern precedence over a later canonical endpoint with different rules. Use canonical paths and check endpoint order before upgrading.
+* **Format2 templates:** Invalid template syntax and direct references to unknown path captures are rejected at startup. A configured namespace template that resolves to an empty value returns HTTP 400. Omit `namespace` for an intentionally cluster-scoped rule.
+* **Request rewrites (Format1 and Format2):** Empty rewrite header or query values now return HTTP 400, including when other values are nonempty. Send only nonempty values. Every generated authorization record must be allowed; a Format2 rule with both sources checks every header–query combination.
+* **Authorization budget:** Both formats allow at most 64 authorization records per request. Format1 counts collected rewrite values; Format2 counts records across all resource rules in the selected mapping. Over-budget requests return HTTP 400, and Format2 mappings with more than 64 resource rules are rejected at startup. Reduce repeated rewrite values or consolidate rules before upgrading.
 
 ### AI inference audit logging
 

@@ -67,6 +67,13 @@ import (
 
 const auditShutdownTimeout = 5 * time.Second
 
+// maxUploadBufferPerConnection caps the total HTTP/2 connection-level
+// receive window per connection across all streams. Without this cap,
+// --http2-max-size x --http2-max-concurrent-streams (default 256 KiB x 100
+// = 25.6 MiB) is committed per connection, and an unauthenticated client
+// can open many connections to commit unbounded aggregate memory.
+const maxUploadBufferPerConnection = 4 << 20
+
 func NewKubeRBACProxyCommand() *cobra.Command {
 	o := options.NewProxyRunOptions()
 	cmd := &cobra.Command{
@@ -259,6 +266,13 @@ func Complete(o *options.ProxyRunOptions) (*completedProxyRunOptions, error) {
 		MaxReadFrameSize:             o.HTTP2MaxSize,
 		MaxUploadBufferPerStream:     int32(o.HTTP2MaxSize),
 		MaxUploadBufferPerConnection: int32(o.HTTP2MaxSize) * int32(o.HTTP2MaxConcurrentStreams),
+	}
+	// Cap the per-connection upload buffer to 4 MiB so unauthenticated
+	// clients cannot commit 25.6 MiB (256 KiB x 100 streams) of memory
+	// per connection before authentication runs. Individual stream
+	// buffers remain at --http2-max-size.
+	if completed.http2Options.MaxUploadBufferPerConnection > maxUploadBufferPerConnection {
+		completed.http2Options.MaxUploadBufferPerConnection = maxUploadBufferPerConnection
 	}
 
 	// HTTP/2 health check: bounds slow-client stalls (including the request
@@ -727,6 +741,25 @@ func applyTLSConfig(config *tls.Config, options *options.TLSConfig) error {
 		return fmt.Errorf("failed to convert TLS curve preferences: %w", err)
 	}
 
+	// Warn when all configured curves are non-FIPS-approved: under FIPS mode
+	// crypto/tls silently drops them from the effective preference list,
+	// leaving an empty set that aborts every TLS handshake with a confusing
+	// error that does not point at the configuration.
+	if len(curvePreferences) > 0 {
+		hasFIPSApproved := false
+		for _, curve := range curvePreferences {
+			switch curve {
+			case tls.CurveP256, tls.CurveP384, tls.CurveP521,
+				tls.X25519MLKEM768, tls.SecP256r1MLKEM768,
+				tls.SecP384r1MLKEM1024, tls.MLKEM1024:
+				hasFIPSApproved = true
+			}
+		}
+		if !hasFIPSApproved {
+			klog.Warningf("TLS curve preferences contain no FIPS-approved curves; under FIPS mode all configured curves would be dropped and every TLS handshake would fail: %v", options.CurvePreferences)
+		}
+	}
+
 	config.CipherSuites = cipherSuiteIDs
 	config.CurvePreferences = curvePreferences
 	config.MinVersion = version
@@ -766,6 +799,9 @@ func parseAuthorizationConfigFile(filePath string) (*authz.Config, error) {
 
 	if configFile.AuthorizationConfig != nil {
 		if err := authz.ValidateAuthorizationConfig(configFile.AuthorizationConfig); err != nil {
+			return nil, fmt.Errorf("invalid authorization config: %w", err)
+		}
+		if err := authz.ValidateFormat1Templates(configFile.AuthorizationConfig); err != nil {
 			return nil, fmt.Errorf("invalid authorization config: %w", err)
 		}
 	}

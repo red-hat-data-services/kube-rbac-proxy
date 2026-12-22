@@ -159,3 +159,34 @@ func TestAuditLogProfileFlagRejectsUnimplementedProfile(t *testing.T) {
 		t.Fatalf("Parse(request) error = %v, want supported-profile error", err)
 	}
 }
+
+func TestValidateUpstreamClientCertPair(t *testing.T) {
+	tests := []struct {
+		name     string
+		certFile string
+		keyFile  string
+		wantErr  bool
+	}{
+		{name: "both empty accepted", certFile: "", keyFile: "", wantErr: false},
+		{name: "both set accepted", certFile: "/tmp/cert.pem", keyFile: "/tmp/key.pem", wantErr: false},
+		{name: "cert without key rejected", certFile: "/tmp/cert.pem", keyFile: "", wantErr: true},
+		{name: "key without cert rejected", certFile: "", keyFile: "/tmp/key.pem", wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			o := NewProxyRunOptions()
+			// Initialize the flagset; Validate dereferences it via
+			// validateDisabledFlags.
+			_ = o.Flags()
+			o.TLS.UpstreamClientCertFile = tc.certFile
+			o.TLS.UpstreamClientKeyFile = tc.keyFile
+			err := o.Validate()
+			if tc.wantErr && err == nil {
+				t.Fatal("expected error")
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
+	}
+}

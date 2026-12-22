@@ -478,6 +478,11 @@ func Test_parseAuthorizationConfigFile(t *testing.T) {
 				}
 				return
 			}
+			if got != nil && got.ResourceAttributes != nil {
+				// CachedTemplates is runtime state populated by
+				// ValidateFormat1Templates, not part of the parsed config.
+				got.ResourceAttributes.CachedTemplates = nil
+			}
 			if !reflect.DeepEqual(got, tt.want) {
 				t.Errorf("parseAuthorizationConfigFile(): %s", cmp.Diff(got, tt.want))
 			}
